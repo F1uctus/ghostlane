@@ -1,0 +1,83 @@
+diff --git a/olc/olc-salutejazz/src/auth.rs b/olc/olc-salutejazz/src/auth.rs
+index fd1c1d0..ab0d18b 100644
+--- a/olc/olc-salutejazz/src/auth.rs
++++ b/olc/olc-salutejazz/src/auth.rs
+@@ -161,7 +161,7 @@ pub async fn issue(api_base: &str, room_ref: &str) -> Result<Credentials, Error>
+             timeout: PRECONNECT_TIMEOUT,
+         };
+         // A browser's fetch: h2 when the server picks it (Chrome's hello).
+-        olc_net::fetch::fetch(&target, &req)
++        olc_net::retry::fetch(&target, &req)
+             .await
+             .map_err(|e| Error::Auth(format!("preconnect: {e}")))
+     };
+diff --git a/olc/olc-salutejazz/src/session.rs b/olc/olc-salutejazz/src/session.rs
+index 7a8b155..7f2902a 100644
+--- a/olc/olc-salutejazz/src/session.rs
++++ b/olc/olc-salutejazz/src/session.rs
+@@ -36,7 +36,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+ use olc_net::link::{DataSink, DatagramSink, LinkEvent};
+-use olc_net::stream::BoxStream;
++use olc_net::stream::{BoxStream, Offer};
+ use olc_net::ws;
+ use olc_rtc::pcstate::PcWatcher;
+ use olc_rtc::peer::{Peer, PeerConfig, PeerEvent};
+@@ -1364,7 +1364,7 @@ fn take_join(max: u32) -> Result<(), Error> {
+ async fn dial(url: &str) -> Result<(ws::Reader<BoxStream>, ws::Writer<BoxStream>), Error> {
+     let target = olc_net::stream::parse_url(url).map_err(|e| Error::Dial(e.to_string()))?;
+     let fut = async {
+-        let stream = olc_net::stream::dial(&target)
++        let dialed = olc_net::retry::dial_for(&target, Offer::WebSocket)
+             .await
+             .map_err(|e| Error::Dial(e.to_string()))?;
+         let req = ws::Request {
+@@ -1374,7 +1374,7 @@ async fn dial(url: &str) -> Result<(ws::Reader<BoxStream>, ws::Writer<BoxStream>
+             read_limit: WS_READ_LIMIT,
+             timeout: WS_HANDSHAKE_TIMEOUT,
+         };
+-        ws::handshake(stream, &req)
++        ws::handshake(dialed.stream, &req)
+             .await
+             .map_err(|e| Error::Dial(e.to_string()))
+     };
+@@ -2096,6 +2096,38 @@ async fn ping(sh: &Shared, gen: &Gen) -> Result<(), Error> {
+ mod tests {
+     use super::*;
+
++    #[tokio::test]
++    async fn transient_refusal_during_preconnect_and_connector_dial() {
++        use tokio::io::{AsyncReadExt, AsyncWriteExt};
++        use tokio::net::TcpSocket;
++
++        for preconnect in [true, false] {
++            let socket = TcpSocket::new_v4().unwrap();
++            socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
++            let addr = socket.local_addr().unwrap();
++            // Reserve the port but refuse the first TCP connection.
++            let server = tokio::spawn(async move {
++                tokio::time::sleep(Duration::from_millis(100)).await;
++                let listener = socket.listen(1).unwrap();
++                let (mut conn, _) = listener.accept().await.unwrap();
++                let mut buf = [0; 4096];
++                assert!(conn.read(&mut buf).await.unwrap() > 0);
++                conn.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
++                    .await
++                    .unwrap();
++            });
++            let err = if preconnect {
++                crate::auth::issue(&format!("http://{addr}"), "abc123:passw0rd")
++                    .await
++                    .unwrap_err()
++            } else {
++                dial(&format!("ws://{addr}/connector")).await.err().unwrap()
++            };
++            assert!(err.to_string().contains("403"), "{err}");
++            server.await.unwrap();
++        }
++    }
++
+     /// The process-wide budget: joins up to it pass, the next one does
+     /// not dial. No other test sets a budget, so only this one counts.
+     #[test]

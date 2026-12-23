@@ -58,11 +58,16 @@ export CARGO_PROFILE_RELEASE_STRIP=false
 # What decides the build: the commit, the profile, the Rust toolchain and the
 # NDK (other compilers compile other code from the same commit), and the scripts.
 stamp="$GHOSTLANE_CORE_COMMIT $profile rust $GHOSTLANE_CORE_TOOLCHAIN ndk $ANDROID_NDK_VERSION $(git hash-object "$HERE/build-ghostlane-core-android.sh") $(git hash-object "$HERE/build-ghostlane-core-host.sh")"
+abis=(arm64-v8a armeabi-v7a x86_64)
+if [ "${GHOSTLANE_ARM64_ONLY:-0}" = 1 ]; then
+  abis=(arm64-v8a)
+  stamp="$stamp arm64-only"
+fi
 kept() {
   local abi
   [ -f "$OUT/ghostlane-core-android.commit" ] || return 1
   [ "$(cat "$OUT/ghostlane-core-android.commit")" = "$stamp" ] || return 1
-  for abi in arm64-v8a armeabi-v7a x86_64; do
+  for abi in "${abis[@]}"; do
     [ -s "$OUT/jniLibs/$abi/libghostlane_core.so" ] || return 1
     [ -s "$OUT/symbols/$abi/libghostlane_core.so" ] || return 1
   done
@@ -130,6 +135,7 @@ for quad in aarch64-linux-android:arm64-v8a:aarch64-linux-android:aarch64-linux-
   armv7-linux-androideabi:armeabi-v7a:armv7a-linux-androideabi:arm-linux-androideabi \
   x86_64-linux-android:x86_64:x86_64-linux-android:x86_64-linux-android; do
   IFS=: read -r target abi clang triple <<< "$quad"
+  if [ "${#abis[@]}" = 1 ] && [ "$abi" != arm64-v8a ]; then continue; fi
   up=$(echo "$target" | tr 'a-z-' 'A-Z_'); low=$(echo "$target" | tr '-' '_')
   export "CARGO_TARGET_${up}_LINKER=$bin/${clang}${api}-clang"
   # cc-rs (aws-lc-sys) looks for arm-linux-androideabi-clang for armv7, a
@@ -211,7 +217,8 @@ for quad in aarch64-linux-android:arm64-v8a:aarch64-linux-android:aarch64-linux-
   say "IMPORTS $abi: $(wc -l < "$chk/imports-$abi.txt" | tr -d ' ') symbols, all in the API $api stubs"
 done
 
-for abi in arm64-v8a armeabi-v7a; do
+for abi in "${abis[@]}"; do
+  if [ "${#abis[@]}" = 1 ] || [ "$abi" = x86_64 ]; then continue; fi
   cmp -s "$chk/exports-x86_64.txt" "$chk/exports-$abi.txt" \
     || { echo "EXPORTS $abi differs from x86_64:" >&2; diff "$chk/exports-x86_64.txt" "$chk/exports-$abi.txt" | head -20 >&2; exit 1; }
   say "EXPORTS $abi: the same $(wc -l < "$chk/exports-$abi.txt" | tr -d ' ') names as x86_64"
@@ -219,8 +226,10 @@ done
 
 # Kotlin bindings: uniffi-bindgen runs on the host.
 (cd "$src" && $cargo_ build --locked -p olc-ffi --features bindgen --bin uniffi-bindgen) 2>&1 | tee -a "$cargo_log"
+bindings_target=x86_64-linux-android
+if [ "${#abis[@]}" = 1 ]; then bindings_target=aarch64-linux-android; fi
 gen="$OUT/kotlin"; mkdir -p "$gen"
-(cd "$src" && target/debug/uniffi-bindgen generate --library "target/x86_64-linux-android/release/libghostlane_core.a" \
+(cd "$src" && target/debug/uniffi-bindgen generate --library "target/$bindings_target/release/libghostlane_core.a" \
     --language kotlin --out-dir "$gen")
 kt=$(find "$gen" -name '*.kt' | head -1)
 [ -n "$kt" ] || { echo "no Kotlin bindings in $gen" >&2; exit 1; }
