@@ -1,3 +1,68 @@
+diff --git a/olc/olc-net/src/retry.rs b/olc/olc-net/src/retry.rs
+index 4474d96..9099693 100644
+--- a/olc/olc-net/src/retry.rs
++++ b/olc/olc-net/src/retry.rs
+@@ -85,6 +85,35 @@ pub async fn dial_for(t: &Target, offer: Offer) -> io::Result<Dialed> {
+     stream::secure(tcp, t, offer).await
+ }
+
++/// Try a provider's known address if the ordinary protected TCP dials
++/// failed. The URL, SNI, certificate name and HTTP authority never change.
++/// No retry after TLS starts, or if socket protection was denied.
++///
++/// # Errors
++/// A connection failure or the TLS error from the single handshake.
++pub async fn dial_for_with_fallback(
++    t: &Target,
++    offer: Offer,
++    fallback: std::net::IpAddr,
++) -> io::Result<Dialed> {
++    let tcp = match dial(|| stream::dial_tcp(t)).await {
++        Ok(tcp) => tcp,
++        Err(first) if retriable(&first) => {
++            let addr = std::net::SocketAddr::new(fallback, t.port);
++            let tcp = crate::net::dial_tcp(addr).await.map_err(|last| {
++                io::Error::new(
++                    last.kind(),
++                    format!("DNS route: {first}; TCP {addr}: {last}"),
++                )
++            })?;
++            let _ = tcp.set_nodelay(true);
++            tcp
++        }
++        Err(e) => return Err(e),
++    };
++    stream::secure(tcp, t, offer).await
++}
++
+ /// [`fetch::fetch`] with the TCP dial tried again. The request is written
+ /// at most once. The whole call, dials and waits included, is bounded by
+ /// `req.timeout`, as Go's client timeout covers every attempt.
+@@ -110,6 +139,24 @@ mod tests {
+     use tokio::net::TcpListener;
+     use tokio::time::Instant;
+
++    #[tokio::test]
++    async fn alternate_address_after_persistent_refusal_preserves_endpoint() {
++        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let port = listener.local_addr().unwrap().port();
++        let target = stream::parse_url(&format!("ws://127.0.0.2:{port}/connector")).unwrap();
++        let mut client =
++            dial_for_with_fallback(&target, Offer::WebSocket, "127.0.0.1".parse().unwrap())
++                .await
++                .unwrap();
++        let (mut peer, _) = listener.accept().await.unwrap();
++        client.stream.write_all(b"ok").await.unwrap();
++        let mut buf = [0; 2];
++        peer.read_exact(&mut buf).await.unwrap();
++        assert_eq!(&buf, b"ok");
++        assert_eq!(target.host, "127.0.0.2");
++        assert_eq!(target.authority, format!("127.0.0.2:{port}"));
++    }
++
+     /// A dial that fails with `kind` until `good` (counted from 1) and notes
+     /// when each try began.
+     async fn run(kind: ErrorKind, good: usize) -> (io::Result<usize>, Vec<Duration>) {
 diff --git a/olc/olc-salutejazz/src/auth.rs b/olc/olc-salutejazz/src/auth.rs
 index fd1c1d0..ab0d18b 100644
 --- a/olc/olc-salutejazz/src/auth.rs
@@ -12,7 +77,7 @@ index fd1c1d0..ab0d18b 100644
              .map_err(|e| Error::Auth(format!("preconnect: {e}")))
      };
 diff --git a/olc/olc-salutejazz/src/session.rs b/olc/olc-salutejazz/src/session.rs
-index 7a8b155..7f2902a 100644
+index 7a8b155..3dd951b 100644
 --- a/olc/olc-salutejazz/src/session.rs
 +++ b/olc/olc-salutejazz/src/session.rs
 @@ -36,7 +36,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
@@ -24,16 +89,29 @@ index 7a8b155..7f2902a 100644
  use olc_net::ws;
  use olc_rtc::pcstate::PcWatcher;
  use olc_rtc::peer::{Peer, PeerConfig, PeerEvent};
-@@ -1364,7 +1364,7 @@ fn take_join(max: u32) -> Result<(), Error> {
+@@ -1364,9 +1364,19 @@ fn take_join(max: u32) -> Result<(), Error> {
  async fn dial(url: &str) -> Result<(ws::Reader<BoxStream>, ws::Writer<BoxStream>), Error> {
      let target = olc_net::stream::parse_url(url).map_err(|e| Error::Dial(e.to_string()))?;
      let fut = async {
 -        let stream = olc_net::stream::dial(&target)
-+        let dialed = olc_net::retry::dial_for(&target, Offer::WebSocket)
++        // A mobile resolver can return an address that refuses every dial.
++        // Only the standard connector has a verified backup A record.
++        let dialed = if url == crate::auth::DEFAULT_CONNECTOR {
++            olc_net::retry::dial_for_with_fallback(
++                &target,
++                Offer::WebSocket,
++                IpAddr::from([178, 248, 233, 18]),
++            )
              .await
-             .map_err(|e| Error::Dial(e.to_string()))?;
+-            .map_err(|e| Error::Dial(e.to_string()))?;
++        } else {
++            olc_net::retry::dial_for(&target, Offer::WebSocket).await
++        }
++        .map_err(|e| Error::Dial(e.to_string()))?;
          let req = ws::Request {
-@@ -1374,7 +1374,7 @@ async fn dial(url: &str) -> Result<(ws::Reader<BoxStream>, ws::Writer<BoxStream>
+             host: &target.authority,
+             path: &target.path,
+@@ -1374,7 +1384,7 @@ async fn dial(url: &str) -> Result<(ws::Reader<BoxStream>, ws::Writer<BoxStream>
              read_limit: WS_READ_LIMIT,
              timeout: WS_HANDSHAKE_TIMEOUT,
          };
@@ -42,7 +120,7 @@ index 7a8b155..7f2902a 100644
              .await
              .map_err(|e| Error::Dial(e.to_string()))
      };
-@@ -2096,6 +2096,38 @@ async fn ping(sh: &Shared, gen: &Gen) -> Result<(), Error> {
+@@ -2096,6 +2106,38 @@ async fn ping(sh: &Shared, gen: &Gen) -> Result<(), Error> {
  mod tests {
      use super::*;
 

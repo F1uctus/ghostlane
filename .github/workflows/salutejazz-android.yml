@@ -48,18 +48,20 @@ jobs:
           git -C "$GHOSTLANE_CORE_SRC" apply --reverse --check "$PWD/scripts/patches/rust-salutejazz.patch"
       - name: Test the SaluteJazz client
         working-directory: out/core/src
-        run: cargo test --locked -p olc-salutejazz --lib
+        run: |
+          cargo test --locked -p olc-net --lib retry::tests
+          cargo test --locked -p olc-salutejazz --lib
       - name: Assemble and verify the lab APK
         shell: bash
         run: |
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
           ./gradlew --no-daemon --no-configuration-cache --max-workers=3 \
-            -Polcbox.version=1.0.543 -Polcbox.versionCode=543 -Polcbox.labSuffix=.mtslab \
+            -Polcbox.version=1.0.543-r2 -Polcbox.versionCode=543 -Polcbox.labSuffix=.mtslab \
             -Polcbox.android.abiFilters=arm64-v8a -PghostlaneCoreDir="$GITHUB_WORKSPACE/out/core" \
             :androidApp:assembleGithubDebug
           apks=(androidApp/build/outputs/apk/github/debug/*.apk)
           test "${#apks[@]}" -eq 1
-          apk=Ghostlane-1.0.543-mtslab-salutejazz-arm64-v8a.apk
+          apk=Ghostlane-1.0.543-r2-mtslab-salutejazz-arm64-v8a.apk
           cp "${apks[0]}" "$apk"
           tools="$ANDROID_HOME/build-tools/36.0.0"
           "$tools/apksigner" verify --verbose "$apk"
@@ -69,7 +71,7 @@ jobs:
           sha256sum "$apk"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: Ghostlane-1.0.543-mtslab-salutejazz-arm64-v8a
-          path: Ghostlane-1.0.543-mtslab-salutejazz-arm64-v8a.apk
+          name: Ghostlane-1.0.543-r2-mtslab-salutejazz-arm64-v8a
+          path: Ghostlane-1.0.543-r2-mtslab-salutejazz-arm64-v8a.apk
           if-no-files-found: error
           compression-level: 0
