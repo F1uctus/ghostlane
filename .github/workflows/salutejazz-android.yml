@@ -39,7 +39,7 @@ jobs:
           packages: platform-tools
       - name: Install build tools
         run: |
-          sdkmanager 'platforms;android-37' 'build-tools;36.0.0' "ndk;$ANDROID_NDK_VERSION"
+          sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0' "ndk;$ANDROID_NDK_VERSION"
           sudo apt-get update -q
           sudo apt-get install -y --no-install-recommends cmake clang libclang-dev
       - name: Build ARM64 core and Kotlin bindings
